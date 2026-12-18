@@ -20,6 +20,7 @@ from app.errors import (
     error_response,
     register_exception_handlers,
 )
+from app.routers.auth_coach import router as auth_coach_router
 
 
 class CSRFMiddleware:
@@ -69,6 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     register_exception_handlers(application)
     application.add_middleware(CSRFMiddleware)
+    application.include_router(auth_coach_router)
 
     @application.get("/api/health")
     def health(

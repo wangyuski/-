@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import ipaddress
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
 
-from fastapi import Request
+from fastapi import Depends, Request
+from sqlalchemy.orm import Session
 
 from app.config import IPNetwork, Settings
+from app.db import get_db
+from app.errors import AppError, ErrorCode
+from app.models import AuthSession, Coach
+from app.services.auth import COACH_COOKIE_NAME, validate_coach_session
+
+ClockFn = Callable[[], datetime]
 
 CSRF_HEADER_NAME = "X-Requested-With"
 CSRF_HEADER_VALUE = "wanlong"
@@ -108,3 +117,45 @@ def is_lan_ip(ip_str: str, lan_cidrs: tuple[IPNetwork, ...]) -> bool:
 def get_app_settings(request: Request) -> Settings:
     """FastAPI dependency returning active application settings."""
     return request.app.state.settings
+
+
+def utc_now() -> datetime:
+    """Return current UTC timestamp."""
+    return datetime.now(timezone.utc)
+
+
+def get_now(request: Request) -> datetime:
+    """FastAPI dependency returning current UTC time (injectable via app.state.clock)."""
+    clock: ClockFn | None = getattr(request.app.state, "clock", None)
+    return clock() if clock is not None else utc_now()
+
+
+@dataclass(frozen=True)
+class CoachAuth:
+    """Authenticated coach and active session context."""
+
+    coach: Coach
+    session: AuthSession
+
+
+def require_coach_allow_pin_change(
+    request: Request,
+    db: Session = Depends(get_db),
+    now: datetime = Depends(get_now),
+) -> CoachAuth:
+    """Authenticate coach via wl_coach cookie; permits pin_must_change=True.
+
+    Used only by /api/me, /api/auth/coach/pin, and /api/auth/coach/logout (R-02).
+    """
+    token = request.cookies.get(COACH_COOKIE_NAME)
+    coach, auth_session, _ = validate_coach_session(db, token=token, now=now)
+    return CoachAuth(coach=coach, session=auth_session)
+
+
+def require_coach(
+    auth: CoachAuth = Depends(require_coach_allow_pin_change),
+) -> CoachAuth:
+    """Authenticate coach and block with 403 PIN_CHANGE_REQUIRED if PIN not yet changed (R-02)."""
+    if auth.coach.pin_must_change:
+        raise AppError(ErrorCode.PIN_CHANGE_REQUIRED)
+    return auth
