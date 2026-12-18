@@ -1,4 +1,4 @@
-"""Media probing helpers built on ffprobe (R-14, T-09; extended by T-10).
+"""Media probing and encrypted HLS transcoding helpers (R-14, R-15, R-16, R-18, R-19; T-09, T-10).
 
 All subprocess invocations pass explicit argument lists (never shell strings)
 and resolve executables cleanly on both Linux and Windows Server 2022.
@@ -8,18 +8,46 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 import shutil
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import IPNetwork
+from app.deps import is_lan_ip
 from app.errors import AppError, ErrorCode
+from app.models import Material, TranscodeJob
 
 MAX_VIDEO_DURATION_SEC = Decimal("1800")
 DEFAULT_FFPROBE_TIMEOUT_SEC = 30.0
 _ALLOWED_MP4_FORMAT_TOKENS = frozenset({"mp4"})
+
+HLS_RENDITIONS: tuple[str, ...] = ("720p", "540p")
+HLS_PLAYLIST_FILENAME = "index.m3u8"
+HLS_KEY_LENGTH_BYTES = 16
+HLS_IV_LENGTH_BYTES = 16
+HLS_DURATION_TOLERANCE_SEC = Decimal("1.0")
+HLS_KEY_URL_PREFIX = "/api/hls/keys"
+HLS_PUBLIC_URL_PREFIX = "/hls"
+MAX_TRANSCODE_ATTEMPTS = 3
+
+_EXTINF_RE = re.compile(r"^#EXTINF:([0-9]+(?:\.[0-9]+)?),")
+_HEX_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
+_BELOW_NORMAL_PRIORITY_CLASS = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class TranscodeVerificationError(ValueError):
+    """Raised when transcoded HLS output fails completeness, encryption, or duration checks."""
 
 
 @dataclass(frozen=True)
@@ -203,3 +231,413 @@ def probe_video(
         width=_parse_optional_positive_int(primary_video.get("width")),
         height=_parse_optional_positive_int(primary_video.get("height")),
     )
+
+
+def default_hls_quality_for_ip(client_ip: str, lan_cidrs: tuple[IPNetwork, ...]) -> str:
+    """Select default HLS quality per R-18: LAN/loopback -> 720p, otherwise 540p."""
+    return "720p" if is_lan_ip(client_ip, lan_cidrs) else "540p"
+
+
+def resolve_hls_quality(
+    *,
+    client_ip: str,
+    lan_cidrs: tuple[IPNetwork, ...],
+    requested_quality: str | None = None,
+) -> str:
+    """Resolve requested quality (720p/540p) or fall back to R-18 IP-based default."""
+    if requested_quality is None:
+        return default_hls_quality_for_ip(client_ip, lan_cidrs)
+
+    clean = requested_quality.strip()
+    if clean not in HLS_RENDITIONS:
+        raise AppError(
+            ErrorCode.VALIDATION_FAILED,
+            "清晰度参数只能为 720p 或 540p",
+            details={"fields": [{"field": "quality", "reason": "清晰度只能为 720p 或 540p"}]},
+        )
+    return clean
+
+
+def build_hls_url(hls_dir: str, quality: str) -> str:
+    """Build the public HLS playlist URL for a material rendition."""
+    if quality not in HLS_RENDITIONS:
+        raise ValueError(f"Unsupported HLS rendition: {quality}")
+    clean_dir = hls_dir.strip("/")
+    return f"{HLS_PUBLIC_URL_PREFIX}/{clean_dir}/{quality}/{HLS_PLAYLIST_FILENAME}"
+
+
+def generate_hls_key_and_iv() -> tuple[bytes, str]:
+    """Generate a random 16-byte AES-128 key and 32-char lowercase hex IV."""
+    key_bytes = secrets.token_bytes(HLS_KEY_LENGTH_BYTES)
+    iv_hex = secrets.token_bytes(HLS_IV_LENGTH_BYTES).hex()
+    return key_bytes, iv_hex
+
+
+def write_hls_key_info(
+    key_workspace_dir: Path,
+    *,
+    material_id: int,
+    key_bytes: bytes,
+    iv_hex: str,
+) -> tuple[Path, Path]:
+    """Write temporary AES-128 key file and 3-line FFmpeg key.info outside HLS_DIR.
+
+    key.info lines:
+      1. /api/hls/keys/{material_id}
+      2. path to 16-byte binary key file
+      3. 32-char hex IV
+    """
+    if len(key_bytes) != HLS_KEY_LENGTH_BYTES:
+        raise ValueError(f"AES-128 key must be {HLS_KEY_LENGTH_BYTES} bytes")
+    if not _HEX_KEY_RE.match(iv_hex.lower()):
+        raise ValueError("AES-128 IV must be a 32-character hex string")
+
+    key_workspace_dir.mkdir(parents=True, exist_ok=True)
+    key_file = key_workspace_dir / "enc.key"
+    key_info_file = key_workspace_dir / "key.info"
+
+    with key_file.open("wb") as handle:
+        handle.write(key_bytes)
+        handle.flush()
+
+    key_uri = f"{HLS_KEY_URL_PREFIX}/{material_id}"
+    key_info_content = f"{key_uri}\n{key_file.as_posix()}\n{iv_hex.lower()}\n"
+    with key_info_file.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(key_info_content)
+        handle.flush()
+
+    if os.name != "nt":
+        for path in (key_file, key_info_file):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+    return key_file, key_info_file
+
+
+def build_hls_transcode_command(
+    src_path: Path,
+    output_dir: Path,
+    key_info_path: Path,
+    *,
+    ffmpeg_dir: Path | None = None,
+) -> list[str]:
+    """Build the exact T-10 two-rendition AES-128 HLS FFmpeg command as an argument list."""
+    ffmpeg_bin = resolve_ffmpeg_path(ffmpeg_dir)
+    filter_complex = (
+        "[0:v]split=2[a][b];"
+        "[a]scale=1280:720:force_original_aspect_ratio=decrease,"
+        "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1[v7];"
+        "[b]scale=960:540:force_original_aspect_ratio=decrease,"
+        "pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1[v5]"
+    )
+    seg_720 = str(output_dir / "720p" / "%05d.ts")
+    m3u8_720 = str(output_dir / "720p" / HLS_PLAYLIST_FILENAME)
+    seg_540 = str(output_dir / "540p" / "%05d.ts")
+    m3u8_540 = str(output_dir / "540p" / HLS_PLAYLIST_FILENAME)
+    key_info_str = str(key_info_path)
+
+    return [
+        ffmpeg_bin,
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        str(src_path),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[v7]",
+        "-map",
+        "0:a:0?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-profile:v",
+        "high",
+        "-pix_fmt",
+        "yuv420p",
+        "-b:v",
+        "1200k",
+        "-maxrate",
+        "1320k",
+        "-bufsize",
+        "2400k",
+        "-force_key_frames",
+        "expr:gte(t,n_forced*6)",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "64k",
+        "-ac",
+        "2",
+        "-f",
+        "hls",
+        "-hls_time",
+        "6",
+        "-hls_playlist_type",
+        "vod",
+        "-hls_key_info_file",
+        key_info_str,
+        "-hls_segment_filename",
+        seg_720,
+        m3u8_720,
+        "-map",
+        "[v5]",
+        "-map",
+        "0:a:0?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-profile:v",
+        "high",
+        "-pix_fmt",
+        "yuv420p",
+        "-b:v",
+        "800k",
+        "-maxrate",
+        "880k",
+        "-bufsize",
+        "1600k",
+        "-force_key_frames",
+        "expr:gte(t,n_forced*6)",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "64k",
+        "-ac",
+        "2",
+        "-f",
+        "hls",
+        "-hls_time",
+        "6",
+        "-hls_playlist_type",
+        "vod",
+        "-hls_key_info_file",
+        key_info_str,
+        "-hls_segment_filename",
+        seg_540,
+        m3u8_540,
+    ]
+
+
+def _lower_posix_priority() -> None:
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+
+
+def build_low_priority_popen_args(
+    cmd: Sequence[str],
+    *,
+    platform_name: str | None = None,
+) -> tuple[list[str], dict[str, Any]]:
+    """Wrap command and Popen kwargs for below-normal CPU priority (R-15, T-10).
+
+    - Windows (nt): BELOW_NORMAL_PRIORITY_CLASS (0x00004000) | CREATE_NO_WINDOW.
+    - POSIX: prepends `nice -n 10` (thread-safe, avoids preexec_fn fork hazards)
+      with os.nice(10) fallback if `nice` executable is absent.
+    """
+    effective_os = platform_name if platform_name is not None else os.name
+    args = list(cmd)
+    if effective_os == "nt":
+        flags = _BELOW_NORMAL_PRIORITY_CLASS | _CREATE_NO_WINDOW
+        return args, {"creationflags": flags}
+
+    nice_bin = shutil.which("nice")
+    if nice_bin:
+        return [nice_bin, "-n", "10", *args], {}
+    return args, {"preexec_fn": _lower_posix_priority}
+
+
+def parse_m3u8_playlist(
+    playlist_path: Path,
+    *,
+    material_id: int,
+    forbidden_secrets: Sequence[str] = (),
+) -> tuple[Decimal, list[str]]:
+    """Validate a single VOD AES-128 HLS playlist and return (total_duration_sec, segment_names)."""
+    if not playlist_path.is_file():
+        raise TranscodeVerificationError(f"缺少播放列表: {playlist_path.name}")
+
+    content = playlist_path.read_text(encoding="utf-8", errors="strict")
+    lowered_content = content.lower()
+    for secret in forbidden_secrets:
+        if secret and secret.lower() in lowered_content:
+            raise TranscodeVerificationError("播放列表不得包含明文密钥")
+
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    if not lines or lines[0] != "#EXTM3U":
+        raise TranscodeVerificationError(f"{playlist_path} 缺少 #EXTM3U 文件头")
+
+    expected_uri_token = f'URI="{HLS_KEY_URL_PREFIX}/{material_id}"'
+    has_key_line = False
+    has_endlist = False
+    total_duration = Decimal("0")
+    segments: list[str] = []
+
+    for line in lines:
+        if line.startswith("#EXT-X-KEY:"):
+            if "METHOD=AES-128" in line and expected_uri_token in line:
+                has_key_line = True
+        elif line == "#EXT-X-ENDLIST":
+            has_endlist = True
+        elif line.startswith("#EXTINF:"):
+            match = _EXTINF_RE.match(line)
+            if not match:
+                raise TranscodeVerificationError(f"无法解析 #EXTINF 行: {line}")
+            total_duration += Decimal(match.group(1))
+        elif not line.startswith("#"):
+            segments.append(line)
+
+    if not has_key_line:
+        raise TranscodeVerificationError(
+            f"{playlist_path} 缺少有效的 AES-128 #EXT-X-KEY 标签（期望 {expected_uri_token}）"
+        )
+    if not has_endlist:
+        raise TranscodeVerificationError(f"{playlist_path} 缺少 #EXT-X-ENDLIST")
+    if not segments:
+        raise TranscodeVerificationError(f"{playlist_path} 未包含任何 ts 分片")
+    if total_duration <= Decimal("0"):
+        raise TranscodeVerificationError(f"{playlist_path} 总时长无效")
+
+    return total_duration, segments
+
+
+def verify_hls_output(
+    output_dir: Path,
+    *,
+    expected_duration_sec: Decimal,
+    material_id: int,
+    tolerance_sec: Decimal = HLS_DURATION_TOLERANCE_SEC,
+    forbidden_secrets: Sequence[str] = (),
+) -> dict[str, Decimal]:
+    """Verify both 720p and 540p HLS outputs before atomic finalization (T-10 #5).
+
+    Ensures:
+    - No plaintext key or key.info files exist anywhere under output_dir.
+    - Both 720p/index.m3u8 and 540p/index.m3u8 exist with AES-128 #EXT-X-KEY tags.
+    - Every referenced .ts segment exists and is non-empty.
+    - Total playlist duration for each rendition is within `tolerance_sec` (1.0s) of source duration.
+    """
+    if not output_dir.is_dir():
+        raise TranscodeVerificationError("HLS 输出目录不存在")
+
+    for path in output_dir.rglob("*"):
+        if path.is_file():
+            lower_name = path.name.lower()
+            if lower_name.endswith(".key") or lower_name == "key.info":
+                raise TranscodeVerificationError(f"HLS 输出目录不得包含密钥文件: {path.name}")
+
+    durations: dict[str, Decimal] = {}
+    for rendition in HLS_RENDITIONS:
+        rendition_dir = output_dir / rendition
+        playlist_path = rendition_dir / HLS_PLAYLIST_FILENAME
+        total_dur, segments = parse_m3u8_playlist(
+            playlist_path,
+            material_id=material_id,
+            forbidden_secrets=forbidden_secrets,
+        )
+
+        for seg_name in segments:
+            if "/" in seg_name or "\\" in seg_name or ".." in seg_name:
+                raise TranscodeVerificationError(f"{rendition} 分片路径非法: {seg_name}")
+            seg_path = rendition_dir / seg_name
+            if not seg_path.is_file() or seg_path.stat().st_size <= 0:
+                raise TranscodeVerificationError(f"{rendition} 缺少有效分片文件: {seg_name}")
+
+        diff = abs(total_dur - expected_duration_sec)
+        if diff > tolerance_sec:
+            raise TranscodeVerificationError(
+                f"{rendition} 转码时长偏差过大: 实际 {total_dur}s，原片 {expected_duration_sec}s（允许 ±{tolerance_sec}s）"
+            )
+        durations[rendition] = total_dur
+
+    return durations
+
+
+def hls_renditions_exist(hls_root: Path, hls_dir: str | None) -> bool:
+    """Return True iff both 720p/index.m3u8 and 540p/index.m3u8 exist on disk."""
+    if not hls_dir:
+        return False
+    base = hls_root / hls_dir.strip("/")
+    return all((base / rendition / HLS_PLAYLIST_FILENAME).is_file() for rendition in HLS_RENDITIONS)
+
+
+def sanitize_transcode_error(
+    raw_error: str,
+    *,
+    secrets_to_redact: Sequence[str] = (),
+    max_len: int = 1000,
+) -> str:
+    """Redact any secret strings/paths and truncate transcode error text before DB/log writes."""
+    cleaned = raw_error.strip()
+    for secret in secrets_to_redact:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+            cleaned = cleaned.replace(secret.lower(), "[REDACTED]")
+            cleaned = cleaned.replace(secret.upper(), "[REDACTED]")
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned or "转码失败"
+
+
+def retry_failed_material_transcode(
+    db: Session,
+    *,
+    material_id: int,
+    now: datetime,
+    commit: bool = True,
+) -> tuple[Material, TranscodeJob]:
+    """Retry a failed video material by transitioning failed -> queued with a NEW TranscodeJob.
+
+    Follows states.md §3:
+      failed -> queued (creates a new transcode_jobs row with attempt=0, status='queued').
+    """
+    material = db.scalar(
+        select(Material)
+        .where(Material.id == material_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if material is None:
+        raise AppError(ErrorCode.NOT_FOUND, "资料不存在")
+
+    if material.type != "video" or material.status != "failed":
+        raise AppError(ErrorCode.INVALID_STATE, "只有转码失败的视频资料可以重试")
+
+    if not material.source_path:
+        raise AppError(ErrorCode.INVALID_STATE, "原片路径缺失，无法重新转码")
+
+    existing_active_job = db.scalar(
+        select(TranscodeJob.id).where(
+            TranscodeJob.material_id == material.id,
+            TranscodeJob.status.in_(("queued", "running")),
+        )
+    )
+    if existing_active_job is not None:
+        raise AppError(ErrorCode.INVALID_STATE, "该资料已有正在排队或转码中的任务")
+
+    material.status = "queued"
+    material.updated_at = now
+
+    new_job = TranscodeJob(
+        material_id=material.id,
+        status="queued",
+        attempt=0,
+        error=None,
+        queued_at=now,
+    )
+    db.add(new_job)
+    db.flush()
+
+    if commit:
+        db.commit()
+        db.refresh(material)
+        db.refresh(new_job)
+
+    return material, new_job
