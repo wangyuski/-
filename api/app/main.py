@@ -29,6 +29,7 @@ from app.routers.courses_admin import router as courses_admin_router
 from app.routers.hls import router as hls_router
 from app.routers.images import router as images_router
 from app.routers.imports import router as imports_router
+from app.routers.learn import router as learn_router
 from app.routers.materials_admin import router as materials_admin_router
 from app.routers.questions import router as questions_router
 from app.routers.settings import router as settings_router
@@ -95,6 +96,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(hls_router)
     application.include_router(materials_admin_router)
     application.include_router(images_router)
+    application.include_router(learn_router)
 
     @application.get("/api/health")
     def health(
