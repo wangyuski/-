@@ -24,6 +24,8 @@ from app.routers.admin_users import router as admin_users_router
 from app.routers.audit import router as audit_router
 from app.routers.auth_admin import router as auth_admin_router
 from app.routers.auth_coach import router as auth_coach_router
+from app.routers.coaches import router as coaches_router
+from app.routers.imports import router as imports_router
 
 
 class CSRFMiddleware:
@@ -77,6 +79,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(auth_admin_router)
     application.include_router(admin_users_router)
     application.include_router(audit_router)
+    application.include_router(coaches_router)
+    application.include_router(imports_router)
 
     @application.get("/api/health")
     def health(
