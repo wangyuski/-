@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -30,6 +31,8 @@ from app.services.crypto import (
     mask_encrypted_phone,
     mask_phone,
 )
+from app.services.export import build_xlsx_response
+from app.services.pins import export_initial_pins, reset_coach_pin
 from app.services.roster import (
     VALID_COACH_BOARDS,
     VALID_COACH_STATUSES,
@@ -60,6 +63,11 @@ class CoachUpdateRequest(BaseModel):
     staff_no: str | None = Field(default=None, max_length=100)
     grade: str | None = Field(default=None, max_length=100)
     duty: str | None = Field(default=None, max_length=100)
+
+
+class InitialPinsExportRequest(BaseModel):
+    branch: str | None = Field(default=None, max_length=100)
+    team: str | None = Field(default=None, max_length=100)
 
 
 def _format_dt(dt: datetime) -> str:
@@ -236,6 +244,32 @@ def list_coaches(
         "page": page,
         "page_size": page_size,
     }
+
+
+@router.post("/api/admin/coaches/initial-pins")
+def download_initial_pins(
+    payload: InitialPinsExportRequest | None = Body(default=None),
+    auth: AdminAuth = Depends(require_admin),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+    client_ip: str = Depends(get_client_ip),
+    now: datetime = Depends(get_now),
+) -> Response:
+    """Regenerate initial PINs for unchanged loginable coaches and return in-memory xlsx (R-04)."""
+    xlsx_bytes, filename = export_initial_pins(
+        db,
+        settings=settings,
+        admin=auth.admin,
+        branch=payload.branch if payload is not None else None,
+        team=payload.team if payload is not None else None,
+        client_ip=client_ip,
+        now=now,
+    )
+    return build_xlsx_response(
+        xlsx_bytes,
+        filename=filename,
+        ascii_fallback="initial-pins.xlsx",
+    )
 
 
 @router.get("/api/admin/coaches/{coach_id}")
@@ -452,3 +486,28 @@ def update_coach(
     db.commit()
     db.refresh(target)
     return serialize_coach(target, data_enc_key_bytes=settings.data_enc_key_bytes)
+
+
+@router.post("/api/admin/coaches/{coach_id}/reset-pin")
+def reset_single_coach_pin(
+    coach_id: int,
+    auth: AdminAuth = Depends(require_admin),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+    client_ip: str = Depends(get_client_ip),
+    now: datetime = Depends(get_now),
+) -> JSONResponse:
+    """Reset a single loginable coach's PIN once, revoke active sessions, and unlock (R-02, R-07)."""
+    initial_pin = reset_coach_pin(
+        db,
+        settings=settings,
+        admin=auth.admin,
+        coach_id=coach_id,
+        client_ip=client_ip,
+        now=now,
+    )
+    return JSONResponse(
+        status_code=200,
+        content={"initial_pin": initial_pin},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
