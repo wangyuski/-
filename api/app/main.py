@@ -27,6 +27,7 @@ from app.routers.auth_coach import router as auth_coach_router
 from app.routers.coaches import router as coaches_router
 from app.routers.courses_admin import router as courses_admin_router
 from app.routers.exams import router as exams_router
+from app.routers.exams_admin import router as exams_admin_router
 from app.routers.hls import router as hls_router
 from app.routers.images import router as images_router
 from app.routers.imports import router as imports_router
@@ -111,6 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(images_router)
     application.include_router(learn_router)
     application.include_router(exams_router)
+    application.include_router(exams_admin_router)
 
     @application.get("/api/health")
     def health(
