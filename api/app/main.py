@@ -28,6 +28,7 @@ from app.routers.coaches import router as coaches_router
 from app.routers.courses_admin import router as courses_admin_router
 from app.routers.imports import router as imports_router
 from app.routers.settings import router as settings_router
+from app.routers.uploads import router as uploads_router
 
 
 class CSRFMiddleware:
@@ -85,6 +86,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(imports_router)
     application.include_router(settings_router)
     application.include_router(courses_admin_router)
+    application.include_router(uploads_router)
 
     @application.get("/api/health")
     def health(
