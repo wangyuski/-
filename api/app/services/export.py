@@ -24,6 +24,24 @@ from fastapi import Response
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE, Cell
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.errors import AppError, ErrorCode
+from app.models import AdminUser, Course
+from app.services.audit import write_audit
+from app.services.crypto import decrypt_phone, mask_encrypted_phone, mask_phone
+from app.services.exam_finish import POINTS_PER_QUESTION
+from app.services.exam_void import AdminExamFilters, build_admin_exams_query
+from app.services.roster import compute_coach_login_state, is_valid_phone
+from app.services.scope import format_scope_label
+from app.services.stats import (
+    AdminCoachFilters,
+    UnqualifiedFilters,
+    build_admin_coaches_query,
+    build_unqualified_query,
+)
 
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -247,3 +265,436 @@ def build_xlsx_response(
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+# ========== T-18 Domain Excel Exports (R-08, R-09, api.md §6-7) ==========
+
+COACHES_EXPORT_SHEET_NAME = "教练名单"
+COACHES_EXPORT_HEADERS: tuple[str, ...] = (
+    "编号",
+    "姓名",
+    "手机号",
+    "分校",
+    "队伍",
+    "板型",
+    "计提等级",
+    "职务",
+    "状态",
+    "登录状态",
+)
+
+EXAMS_EXPORT_SHEET_NAME = "考试成绩"
+EXAMS_EXPORT_HEADERS: tuple[str, ...] = (
+    "考试ID",
+    "课程",
+    "编号",
+    "姓名",
+    "手机号",
+    "分校",
+    "队伍",
+    "轮次",
+    "考试次数",
+    "答对题数",
+    "总题数",
+    "得分",
+    "满分",
+    "正确率(%)",
+    "及格线(%)",
+    "是否及格",
+    "交卷方式",
+    "切屏次数",
+    "交卷时间",
+    "是否作废",
+    "作废原因",
+)
+
+UNQUALIFIED_EXPORT_SHEET_NAME = "未达标名单"
+UNQUALIFIED_EXPORT_HEADERS: tuple[str, ...] = (
+    "编号",
+    "姓名",
+    "手机号",
+    "分校",
+    "队伍",
+    "当前状态",
+    "最高分(%)",
+    "已考次数",
+)
+
+_BOARD_LABELS: dict[str, str] = {
+    "snowboard": "单板",
+    "ski": "双板",
+    "both": "双修",
+}
+
+_STATUS_LABELS: dict[str, str] = {
+    "active": "在岗可约",
+    "leave": "请假",
+    "disabled": "停用",
+}
+
+_LOGIN_STATE_LABELS: dict[str, str] = {
+    "ok": "正常",
+    "no_phone": "待补全·不可登录",
+    "disabled": "已停用",
+    "no_pin": "待发PIN",
+}
+
+_STAGE_LABELS: dict[str, str] = {
+    "learning": "学习中",
+    "exam_ready": "可以考试",
+    "in_exam": "考试中",
+    "relearning": "需要重学",
+}
+
+_SUBMIT_REASON_LABELS: dict[str, str] = {
+    "manual": "手动交卷",
+    "timeout": "超时自动交卷",
+    "switch": "切屏自动交卷",
+}
+
+
+def enforce_full_phone_permission(admin: AdminUser, full_phone: bool) -> None:
+    """Enforce R-09: only top-level admin may export unmasked phone numbers (never silently downgrade)."""
+    if full_phone and admin.role != "admin":
+        raise AppError(ErrorCode.FORBIDDEN, "只有管理员可以导出完整手机号")
+
+
+def format_export_phone(
+    phone_enc: bytes | None,
+    *,
+    full_phone: bool,
+    data_enc_key_bytes: bytes,
+) -> str:
+    """Format an encrypted coach phone number as full (admin only) or R-09 masked text."""
+    if phone_enc is None:
+        return ""
+    if full_phone:
+        return decrypt_phone(phone_enc, data_enc_key_bytes)
+    return mask_encrypted_phone(phone_enc, data_enc_key_bytes) or ""
+
+
+def exporter_label(admin: AdminUser) -> str:
+    """Format exporter identity for Row 1 metadata."""
+    display = (admin.display_name or "").strip()
+    if display and display != admin.username:
+        return f"{display}（{admin.username}）"
+    return display or admin.username
+
+
+def _sanitize_filter_q(q: str | None) -> str | None:
+    if q is None:
+        return None
+    cleaned = q.strip()
+    if not cleaned:
+        return None
+    if is_valid_phone(cleaned):
+        return mask_phone(cleaned)
+    return cleaned
+
+
+def _format_filename_parts(scope_label: str, now: datetime) -> tuple[str, str]:
+    ts_part = now.astimezone(SHANGHAI_TZ).strftime("%Y%m%d-%H%M%S")
+    scope_part = scope_label.replace(" / ", "-").replace("/", "-")
+    return scope_part, ts_part
+
+
+def _record_export_audit(
+    db: Session,
+    *,
+    admin: AdminUser,
+    export_kind: str,
+    scope_label: str,
+    filters: dict[str, Any],
+    row_count: int,
+    full_phone: bool,
+    client_ip: str,
+    now: datetime,
+) -> None:
+    """Write mandatory `export.download` audit entry (R-09, api.md §7)."""
+    write_audit(
+        db,
+        actor_type="admin",
+        actor_id=admin.id,
+        action="export.download",
+        target_type="export",
+        target_id=export_kind,
+        detail={
+            "export_kind": export_kind,
+            "scope": scope_label,
+            "filters": filters,
+            "row_count": row_count,
+            "full_phone": bool(full_phone),
+        },
+        ip=client_ip,
+        at=now,
+    )
+
+
+def export_coaches_xlsx(
+    db: Session,
+    *,
+    settings: Settings,
+    admin: AdminUser,
+    filters: AdminCoachFilters,
+    full_phone: bool,
+    client_ip: str,
+    now: datetime,
+) -> tuple[bytes, str]:
+    """Export filtered, R-08 scoped coach list as in-memory .xlsx and audit `export.download`."""
+    enforce_full_phone_permission(admin, full_phone)
+
+    _, list_stmt = build_admin_coaches_query(
+        admin,
+        filters=filters,
+        phone_hmac_key=settings.phone_hmac_key,
+    )
+    coaches = list(db.scalars(list_stmt).all())
+
+    rows: list[tuple[Any, ...]] = []
+    for coach in coaches:
+        board_text = _BOARD_LABELS.get(coach.board, "") if coach.board else (coach.board_raw or "")
+        login_state = compute_coach_login_state(coach)
+        rows.append(
+            (
+                coach.staff_no or "",
+                coach.name,
+                format_export_phone(
+                    coach.phone_enc,
+                    full_phone=full_phone,
+                    data_enc_key_bytes=settings.data_enc_key_bytes,
+                ),
+                coach.branch,
+                coach.team or "",
+                board_text,
+                coach.grade or "",
+                coach.duty or "",
+                _STATUS_LABELS.get(coach.status, coach.status),
+                _LOGIN_STATE_LABELS.get(login_state, login_state),
+            )
+        )
+
+    scope_label = format_scope_label(admin, req_branch=filters.branch, req_team=filters.team)
+    extra_parts = [f"共 {len(rows)} 条"]
+    if full_phone:
+        extra_parts.append("含完整手机号")
+
+    xlsx_bytes = build_xlsx(
+        sheet_name=COACHES_EXPORT_SHEET_NAME,
+        headers=COACHES_EXPORT_HEADERS,
+        rows=rows,
+        exporter=exporter_label(admin),
+        exported_at=now,
+        scope=scope_label,
+        extra_info=" | ".join(extra_parts),
+    )
+
+    _record_export_audit(
+        db,
+        admin=admin,
+        export_kind="coaches",
+        scope_label=scope_label,
+        filters={
+            "branch": filters.branch,
+            "team": filters.team,
+            "board": filters.board,
+            "status": filters.status,
+            "login_state": filters.login_state,
+            "q": _sanitize_filter_q(filters.q),
+        },
+        row_count=len(rows),
+        full_phone=full_phone,
+        client_ip=client_ip,
+        now=now,
+    )
+    db.commit()
+
+    scope_part, ts_part = _format_filename_parts(scope_label, now)
+    return xlsx_bytes, f"教练名单-{scope_part}-{ts_part}.xlsx"
+
+
+def export_exams_xlsx(
+    db: Session,
+    *,
+    settings: Settings,
+    admin: AdminUser,
+    filters: AdminExamFilters,
+    full_phone: bool,
+    client_ip: str,
+    now: datetime,
+) -> tuple[bytes, str]:
+    """Export filtered, R-08 scoped exams list as in-memory .xlsx and audit `export.download`."""
+    enforce_full_phone_permission(admin, full_phone)
+
+    _, list_stmt = build_admin_exams_query(
+        admin,
+        filters=filters,
+        phone_hmac_key=settings.phone_hmac_key,
+    )
+    db_rows = db.execute(list_stmt).all()
+
+    rows: list[tuple[Any, ...]] = []
+    for exam, coach, course, _voided_by_name in db_rows:
+        correct_count = int(exam.correct_count) if exam.correct_count is not None else None
+        total_count = int(exam.total_count)
+        points = correct_count * POINTS_PER_QUESTION if correct_count is not None else None
+        full_points = total_count * POINTS_PER_QUESTION
+        score_pct = float(exam.score_pct) if exam.score_pct is not None else None
+        submit_label = (
+            _SUBMIT_REASON_LABELS.get(exam.submit_reason, exam.submit_reason)
+            if exam.submit_reason is not None
+            else ""
+        )
+        rows.append(
+            (
+                int(exam.id),
+                course.name,
+                coach.staff_no or "",
+                coach.name,
+                format_export_phone(
+                    coach.phone_enc,
+                    full_phone=full_phone,
+                    data_enc_key_bytes=settings.data_enc_key_bytes,
+                ),
+                coach.branch,
+                coach.team or "",
+                int(exam.round),
+                int(exam.attempt_no),
+                correct_count,
+                total_count,
+                points,
+                full_points,
+                score_pct,
+                int(exam.pass_pct),
+                exam.passed,
+                submit_label,
+                int(exam.leave_count),
+                exam.submitted_at,
+                exam.voided_at is not None,
+                exam.void_reason or "",
+            )
+        )
+
+    scope_label = format_scope_label(admin, req_branch=filters.branch, req_team=filters.team)
+    extra_parts = [f"共 {len(rows)} 条"]
+    if full_phone:
+        extra_parts.append("含完整手机号")
+
+    xlsx_bytes = build_xlsx(
+        sheet_name=EXAMS_EXPORT_SHEET_NAME,
+        headers=EXAMS_EXPORT_HEADERS,
+        rows=rows,
+        exporter=exporter_label(admin),
+        exported_at=now,
+        scope=scope_label,
+        extra_info=" | ".join(extra_parts),
+    )
+
+    _record_export_audit(
+        db,
+        admin=admin,
+        export_kind="exams",
+        scope_label=scope_label,
+        filters={
+            "course_id": filters.course_id,
+            "branch": filters.branch,
+            "team": filters.team,
+            "passed": filters.passed,
+            "submit_reason": filters.submit_reason,
+            "voided": filters.voided,
+            "include_voided": filters.include_voided,
+            "from": filters.from_at,
+            "to": filters.to_at,
+            "q": _sanitize_filter_q(filters.q),
+        },
+        row_count=len(rows),
+        full_phone=full_phone,
+        client_ip=client_ip,
+        now=now,
+    )
+    db.commit()
+
+    scope_part, ts_part = _format_filename_parts(scope_label, now)
+    return xlsx_bytes, f"考试成绩-{scope_part}-{ts_part}.xlsx"
+
+
+def export_unqualified_xlsx(
+    db: Session,
+    *,
+    settings: Settings,
+    admin: AdminUser,
+    filters: UnqualifiedFilters,
+    full_phone: bool,
+    client_ip: str,
+    now: datetime,
+) -> tuple[bytes, str]:
+    """Export R-08 scoped unqualified coaches for a course as in-memory .xlsx and audit."""
+    enforce_full_phone_permission(admin, full_phone)
+
+    course = db.scalar(select(Course).where(Course.id == filters.course_id))
+    if course is None:
+        raise AppError(ErrorCode.NOT_FOUND, "课程不存在")
+
+    _, list_stmt = build_unqualified_query(
+        admin,
+        filters=filters,
+        phone_hmac_key=settings.phone_hmac_key,
+    )
+    db_rows = db.execute(list_stmt).all()
+
+    rows: list[tuple[Any, ...]] = []
+    for coach, stage, best_pct, attempts in db_rows:
+        stage_str = str(stage)
+        rows.append(
+            (
+                coach.staff_no or "",
+                coach.name,
+                format_export_phone(
+                    coach.phone_enc,
+                    full_phone=full_phone,
+                    data_enc_key_bytes=settings.data_enc_key_bytes,
+                ),
+                coach.branch,
+                coach.team or "",
+                _STAGE_LABELS.get(stage_str, stage_str),
+                float(best_pct) if best_pct is not None else None,
+                int(attempts or 0),
+            )
+        )
+
+    scope_label = format_scope_label(admin, req_branch=filters.branch, req_team=filters.team)
+    extra_parts = [f"课程：{course.name}", f"共 {len(rows)} 人"]
+    if full_phone:
+        extra_parts.append("含完整手机号")
+
+    xlsx_bytes = build_xlsx(
+        sheet_name=UNQUALIFIED_EXPORT_SHEET_NAME,
+        headers=UNQUALIFIED_EXPORT_HEADERS,
+        rows=rows,
+        exporter=exporter_label(admin),
+        exported_at=now,
+        scope=scope_label,
+        extra_info=" | ".join(extra_parts),
+    )
+
+    _record_export_audit(
+        db,
+        admin=admin,
+        export_kind="unqualified",
+        scope_label=scope_label,
+        filters={
+            "course_id": int(course.id),
+            "course_name": course.name,
+            "branch": filters.branch,
+            "team": filters.team,
+            "stage": filters.stage,
+            "q": _sanitize_filter_q(filters.q),
+        },
+        row_count=len(rows),
+        full_phone=full_phone,
+        client_ip=client_ip,
+        now=now,
+    )
+    db.commit()
+
+    scope_part, ts_part = _format_filename_parts(scope_label, now)
+    return xlsx_bytes, f"未达标名单-{course.name}-{scope_part}-{ts_part}.xlsx"
