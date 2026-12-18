@@ -35,6 +35,7 @@ from app.routers.materials_admin import router as materials_admin_router
 from app.routers.questions import router as questions_router
 from app.routers.settings import router as settings_router
 from app.routers.uploads import router as uploads_router
+from app.services.sweeper import ExamTimeoutSweeper
 
 
 class CSRFMiddleware:
@@ -65,9 +66,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        def _sweeper_now():
+            clock = getattr(application.state, "clock", None)
+            return clock() if clock is not None else None
+
+        sweeper = ExamTimeoutSweeper(
+            application.state.session_factory,
+            now_fn=_sweeper_now,
+        )
+        application.state.exam_sweeper = sweeper
+        sweeper.start()
         try:
             yield
         finally:
+            sweeper.stop()
             application.state.engine.dispose()
 
     application = FastAPI(
