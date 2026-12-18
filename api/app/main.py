@@ -20,6 +20,9 @@ from app.errors import (
     error_response,
     register_exception_handlers,
 )
+from app.routers.admin_users import router as admin_users_router
+from app.routers.audit import router as audit_router
+from app.routers.auth_admin import router as auth_admin_router
 from app.routers.auth_coach import router as auth_coach_router
 
 
@@ -71,6 +74,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_exception_handlers(application)
     application.add_middleware(CSRFMiddleware)
     application.include_router(auth_coach_router)
+    application.include_router(auth_admin_router)
+    application.include_router(admin_users_router)
+    application.include_router(audit_router)
 
     @application.get("/api/health")
     def health(

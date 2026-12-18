@@ -8,13 +8,21 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fastapi import Depends, Request
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import IPNetwork, Settings
 from app.db import get_db
 from app.errors import AppError, ErrorCode
-from app.models import AuthSession, Coach
-from app.services.auth import COACH_COOKIE_NAME, validate_coach_session
+from app.models import AdminUser, AuthSession, Coach
+from app.services.auth import (
+    ADMIN_COOKIE_NAME,
+    ADMIN_SESSION_TTL,
+    COACH_COOKIE_NAME,
+    LAST_SEEN_UPDATE_INTERVAL,
+    validate_coach_session,
+)
+from app.services.crypto import hash_token
 
 ClockFn = Callable[[], datetime]
 
@@ -158,4 +166,85 @@ def require_coach(
     """Authenticate coach and block with 403 PIN_CHANGE_REQUIRED if PIN not yet changed (R-02)."""
     if auth.coach.pin_must_change:
         raise AppError(ErrorCode.PIN_CHANGE_REQUIRED)
+    return auth
+
+
+@dataclass(frozen=True)
+class AdminAuth:
+    """Authenticated admin/branch_head/team_lead and active session context."""
+
+    admin: AdminUser
+    session: AuthSession
+
+
+def validate_admin_session(
+    db: Session,
+    *,
+    token: str | None,
+    now: datetime,
+) -> tuple[AdminUser, AuthSession, bool]:
+    """Validate wl_admin cookie token and refresh last_seen_at at most once per minute (R-07).
+
+    Returns (admin, session, session_refreshed).
+    """
+    if not token:
+        raise AppError(ErrorCode.AUTH_REQUIRED)
+
+    token_digest = hash_token(token)
+    auth_session = db.scalar(
+        select(AuthSession).where(
+            AuthSession.token_hash == token_digest,
+            AuthSession.admin_id.is_not(None),
+        )
+    )
+    if auth_session is None or auth_session.revoked_at is not None:
+        raise AppError(ErrorCode.AUTH_REQUIRED)
+
+    # 8-hour inactivity timeout (R-07)
+    if now >= auth_session.expires_at or (now - auth_session.last_seen_at) >= ADMIN_SESSION_TTL:
+        raise AppError(ErrorCode.AUTH_REQUIRED)
+
+    admin = db.scalar(select(AdminUser).where(AdminUser.id == auth_session.admin_id))
+    if admin is None or not admin.active:
+        raise AppError(ErrorCode.AUTH_REQUIRED)
+
+    refreshed = False
+    if (now - auth_session.last_seen_at) >= LAST_SEEN_UPDATE_INTERVAL:
+        auth_session.last_seen_at = now
+        auth_session.expires_at = now + ADMIN_SESSION_TTL
+        db.commit()
+        refreshed = True
+
+    return admin, auth_session, refreshed
+
+
+def require_any_admin_allow_password_change(
+    request: Request,
+    db: Session = Depends(get_db),
+    now: datetime = Depends(get_now),
+) -> AdminAuth:
+    """Authenticate any backend role via wl_admin cookie; permits must_change_password=True.
+
+    Used by /api/admin/me, /api/auth/admin/password, and /api/auth/admin/logout.
+    """
+    token = request.cookies.get(ADMIN_COOKIE_NAME)
+    admin, auth_session, _ = validate_admin_session(db, token=token, now=now)
+    return AdminAuth(admin=admin, session=auth_session)
+
+
+def require_any_admin(
+    auth: AdminAuth = Depends(require_any_admin_allow_password_change),
+) -> AdminAuth:
+    """Authenticate any backend role (admin/branch_head/team_lead); enforce password change."""
+    if auth.admin.must_change_password:
+        raise AppError(ErrorCode.PASSWORD_CHANGE_REQUIRED)
+    return auth
+
+
+def require_admin(
+    auth: AdminAuth = Depends(require_any_admin),
+) -> AdminAuth:
+    """Require top-level admin role; branch_head and team_lead receive 403 FORBIDDEN (R-08)."""
+    if auth.admin.role != "admin":
+        raise AppError(ErrorCode.FORBIDDEN)
     return auth
