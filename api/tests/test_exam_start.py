@@ -427,7 +427,7 @@ def test_editing_original_question_does_not_alter_active_exam_snapshot(demo_env)
                 {"key": "A", "text": "全新选项A"},
                 {"key": "B", "text": "全新选项B"},
             ]
-            q.answer = ["B"]
+            q.answer = ["A", "B"] if q.type == "multiple" else ["B"]
             q.analysis = "全新解析"
             q.version += 1
             q.status = "pending_review"
