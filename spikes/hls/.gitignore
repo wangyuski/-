@@ -1,0 +1,8 @@
+# Generated test video, encrypted HLS segments, and local AES keys (never commit)
+media/
+*.key
+key.info
+*.mp4
+*.ts
+*.m3u8
+__pycache__/

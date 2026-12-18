@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>T-03 加密播放验证 · 登录</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+      background: #f3f5f8;
+      color: #1f2937;
+      min-width: 320px;
+    }
+    .card {
+      max-width: 520px;
+      margin: 12px auto;
+      background: #fff;
+      border-radius: 12px;
+      padding: 20px;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.06);
+    }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    p { font-size: 14px; line-height: 1.5; color: #4b5563; margin: 8px 0; }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .badge-ok { background: #dcfce7; color: #166534; }
+    .badge-warn { background: #fef3c7; color: #92400e; }
+    .badge-err { background: #fee2e2; color: #991b1b; }
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 12px 16px;
+      margin-top: 12px;
+      font-size: 16px;
+      font-weight: 600;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      text-align: center;
+      text-decoration: none;
+    }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-secondary { background: #e5e7eb; color: #111827; }
+    .btn-danger { background: #fee2e2; color: #991b1b; }
+    .kv {
+      background: #f9fafb;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-top: 12px;
+      font-size: 12px;
+      word-break: break-all;
+      color: #374151;
+    }
+    .result-box {
+      margin-top: 10px;
+      padding: 10px;
+      border-radius: 8px;
+      background: #111827;
+      color: #f9fafb;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      display: none;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>T-03 手机加密播放技术验证</h1>
+    <p>本页面仅用于局域网真机验证 AES-128 加密 HLS 与 HttpOnly Cookie 鉴权，不涉及真实账号与业务数据。</p>
+
+    <div id="status-area">
+      <span class="badge badge-warn">正在检查状态…</span>
+    </div>
+
+    <form method="post" action="/api/spike/login" id="login-form">
+      <button type="submit" class="btn btn-primary">模拟登录（种 HttpOnly Cookie 并进入播放页）</button>
+    </form>
+
+    <a href="/player" class="btn btn-secondary">直接进入播放页（不改登录状态）</a>
+
+    <button type="button" class="btn btn-secondary" id="btn-test-key">测试当前状态访问密钥 /api/hls/keys/1</button>
+    <button type="button" class="btn btn-danger" id="btn-logout">退出登录（清除 Cookie）</button>
+
+    <div id="key-test-result" class="result-box"></div>
+
+    <div class="kv">
+      <div><strong>当前地址：</strong><span id="info-url"></span></div>
+      <div><strong>User-Agent：</strong><span id="info-ua"></span></div>
+      <div><strong>测试媒体：</strong><span id="info-media">检查中…</span></div>
+    </div>
+  </div>
+
+  <script>
+    document.getElementById("info-url").textContent = window.location.href;
+    document.getElementById("info-ua").textContent = navigator.userAgent;
+
+    async function refreshStatus() {
+      const area = document.getElementById("status-area");
+      const mediaEl = document.getElementById("info-media");
+      try {
+        const res = await fetch("/api/spike/status", { credentials: "same-origin" });
+        const data = await res.json();
+        if (data.logged_in) {
+          area.innerHTML = '<span class="badge badge-ok">已登录（HttpOnly Cookie 有效）</span>';
+        } else {
+          area.innerHTML = '<span class="badge badge-warn">未登录（无有效 Cookie，密钥应返回 401）</span>';
+        }
+        if (data.media_ready && data.meta) {
+          mediaEl.textContent = "就绪（时长 " + data.meta.duration_sec + "s，含 720p / 540p 两档 AES-128 HLS）";
+        } else {
+          mediaEl.textContent = "未就绪：请先在开发电脑执行 spikes/hls/prepare_video.sh";
+        }
+      } catch (err) {
+        area.innerHTML = '<span class="badge badge-err">状态获取失败：' + String(err) + '</span>';
+      }
+    }
+
+    document.getElementById("btn-test-key").addEventListener("click", async () => {
+      const box = document.getElementById("key-test-result");
+      box.style.display = "block";
+      box.textContent = "正在请求 /api/hls/keys/1 ...";
+      try {
+        const res = await fetch("/api/hls/keys/1", { credentials: "same-origin" });
+        const buf = await res.arrayBuffer();
+        box.textContent =
+          "HTTP " + res.status + " | Content-Type: " + (res.headers.get("content-type") || "-") +
+          " | 字节数: " + buf.byteLength +
+          (res.status === 200 && buf.byteLength === 16 ? " (正常：16 字节 AES-128 密钥)" :
+           res.status === 401 ? " (正常：未登录已拦截)" : "");
+      } catch (err) {
+        box.textContent = "请求异常: " + String(err);
+      }
+    });
+
+    document.getElementById("btn-logout").addEventListener("click", async () => {
+      await fetch("/api/spike/logout", { method: "POST", credentials: "same-origin" });
+      await refreshStatus();
+      const box = document.getElementById("key-test-result");
+      box.style.display = "block";
+      box.textContent = "已退出登录，Cookie 已清除。";
+    });
+
+    refreshStatus();
+  </script>
+</body>
+</html>
