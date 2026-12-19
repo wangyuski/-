@@ -1,19 +1,30 @@
 <script setup lang="ts">
-const title = '万龙滑雪学校 · 管理后台'
+import { computed } from 'vue'
+import { useRoute } from 'vue-router'
+import { useNetworkStatus } from '../shared/network'
+import AdminLayout from './components/AdminLayout.vue'
+
+const route = useRoute()
+const { isOnline } = useNetworkStatus()
+
+const isStandalone = computed(() => Boolean(route.meta.standalone))
 </script>
 
 <template>
-  <main class="admin-shell">
-    <h1>{{ title }}</h1>
-    <p>系统初始化中</p>
-  </main>
+  <div class="admin-app-root">
+    <div v-if="!isOnline" class="offline-bar" role="status">
+      网络已断开，正在重连…
+    </div>
+
+    <RouterView v-if="isStandalone" />
+    <AdminLayout v-else>
+      <RouterView />
+    </AdminLayout>
+  </div>
 </template>
 
 <style scoped>
-.admin-shell {
-  min-width: 1280px;
-  margin: 0 auto;
-  padding: 32px;
-  font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+.admin-app-root {
+  min-height: 100vh;
 }
 </style>
